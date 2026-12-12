@@ -16,17 +16,21 @@
 #include <string>
 #include <vector>
 #include <cstring>
+#include <cwchar>
+#include <set>
+#include "pe_loader.h"
 
-typedef bool (*ScLoadFn)(const wchar_t*, void*, char*, size_t);
-typedef bool (*ScRunFn)(void*, DWORD*);
-typedef void (*ScFreeFn)(void*);
+typedef bool (*ScLoadFn)(const wchar_t*, sc::LoadedPe*, char*, size_t);
+typedef bool (*ScRunFn)(sc::LoadedPe*, DWORD*);
+typedef void (*ScFreeFn)(sc::LoadedPe*);
 
 // LoadedPe layout must match src/pe_loader.h (first fields only are read
 // here via the report file; the struct itself is opaque to the harness).
 static std::wstring ExeDir() {
-    wchar_t buf[MAX_PATH];
-    GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    std::wstring s = buf;
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (!n || n >= MAX_PATH) return L"";
+    std::wstring s(buf, n);
     size_t p = s.find_last_of(L"\\/");
     return p == std::wstring::npos ? L"." : s.substr(0, p);
 }
@@ -37,26 +41,101 @@ static std::string ReadFileStr(const std::wstring& path) {
     std::string out;
     char tmp[4096];
     size_t n;
-    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0) out.append(tmp, n);
+    constexpr size_t maxReport = 4 * 1024 * 1024;
+    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0) {
+        if (n > maxReport - out.size()) { fclose(f); return ""; }
+        out.append(tmp, n);
+    }
+    bool ok = !ferror(f);
     fclose(f);
-    return out;
+    return ok ? out : std::string();
 }
 
-static void WriteFileStr(const std::wstring& path, const std::string& data) {
+static bool WriteFileStr(const std::wstring& path, const std::string& data) {
     FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return;
-    fwrite(data.data(), 1, data.size(), f);
-    fclose(f);
+    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) return false;
+    bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+    return fclose(f) == 0 && ok;
 }
 
 static std::wstring JoinDir(const std::wstring& dir, const wchar_t* name) {
     return dir + L"\\" + name;
 }
 
+// A run must not consume a previous run's reports. All verifier parents
+// in this Windows session serialize because guests use fixed report names.
+struct RunLock {
+    HANDLE handle = CreateMutexW(nullptr, FALSE, L"Local\\ScarlettCompat.VerifyReports.v1");
+    bool held = false;
+    bool Acquire() {
+        if (!handle) return false;
+        DWORD result = WaitForSingleObject(handle, 0);
+        held = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+        return held;
+    }
+    ~RunLock() { if (held) ReleaseMutex(handle); if (handle) CloseHandle(handle); }
+};
+
+static bool RemoveOldReport(const std::wstring& path) {
+    if (DeleteFileW(path.c_str())) return true;
+    return GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
+// Strict stage records; detail text is diagnostic only.
+static bool ReportPasses(const std::string& report) {
+    if (report.empty() || report.back() != '\n') return false;
+    std::set<std::string> stages;
+    size_t pos = 0;
+    while (pos < report.size()) {
+        size_t end = report.find('\n', pos);
+        std::string line = report.substr(pos, end - pos);
+        pos = end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        size_t eq = line.find('=');
+        if (eq == 0 || eq == std::string::npos) return false;
+        std::string key = line.substr(0, eq);
+        if (key.size() >= 7 && key.compare(key.size() - 7, 7, "_detail") == 0) continue;
+        if (line.substr(eq + 1) != "PASS" || !stages.insert(key).second) return false;
+    }
+    return !stages.empty();
+}
+
+static bool ParseTimeout(const wchar_t* arg, DWORD& value) {
+    if (!arg || !*arg) return false;
+    unsigned long long n = 0;
+    for (; *arg; ++arg) {
+        if (*arg < L'0' || *arg > L'9') return false;
+        n = n * 10 + (*arg - L'0');
+        if (n >= INFINITE) return false;
+    }
+    if (!n) return false;
+    value = static_cast<DWORD>(n);
+    return true;
+}
+
+static int SelfTest() {
+    DWORD timeout = 0;
+    bool ok = ReportPasses("runtime=PASS\nruntime_detail=contains =FAIL\n")
+        && ReportPasses("a=PASS\r\nb=PASS\r\n")
+        && !ReportPasses("a=PASSING\n")
+        && !ReportPasses("a_detail=PASS\n")
+        && !ReportPasses("a=PASS\nb=FAIL\n")
+        && !ReportPasses("a=PASS")
+        && !ReportPasses("a=PASS\na=PASS\n")
+        && !ReportPasses("")
+        && ParseTimeout(L"60000", timeout) && timeout == 60000
+        && !ParseTimeout(L"0", timeout) && !ParseTimeout(L"-1", timeout)
+        && !ParseTimeout(L"4294967295", timeout) && !ParseTimeout(L"12x", timeout);
+    printf("[verify] self-test: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 // ---- child mode: load + run the guest in-process ----
 static int ChildRun(const wchar_t* guestPath, DWORD timeoutMs) {
     (void)timeoutMs;
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
     std::wstring dir = ExeDir();
+    if (dir.empty()) return 0xE0000001;
     // Keep the loader report beside the harness, never in the game folder,
     // but honour an inherited SCARLETT_LOG_PATH so each boot can rotate the
     // log instead of appending to one cumulative file (boot #78: 970 runs,
@@ -81,12 +160,10 @@ static int ChildRun(const wchar_t* guestPath, DWORD timeoutMs) {
         return 0xE0000001;
     }
 
-    // The LoadedPe struct is defined in the layer; allocate a generous
-    // opaque buffer (struct is ~600 bytes; 4 KB is safe).
-    std::vector<uint8_t> peBuf(4096, 0);
+    sc::LoadedPe pe{};
     char err[1024] = {};
     std::string report;
-    bool ok = scLoad(guestPath, peBuf.data(), err, sizeof(err));
+    bool ok = scLoad(guestPath, &pe, err, sizeof(err));
     if (!ok) {
         report = "loader=FAIL\nloader_detail=" + std::string(err) + "\n";
         WriteFileStr(JoinDir(dir, L"load_report.txt"), report);
@@ -94,17 +171,21 @@ static int ChildRun(const wchar_t* guestPath, DWORD timeoutMs) {
         return 0xE0000002;
     }
     report = "loader=PASS\n";
-    WriteFileStr(JoinDir(dir, L"load_report.txt"), report);
+    if (!WriteFileStr(JoinDir(dir, L"load_report.txt"), report)) {
+        scFree(&pe);
+        return 0xE0000002;
+    }
     printf("[verify] LOAD PASS\n");
 
     // Run the guest. Its entry point is a normal EXE entry: on return it
     // calls ExitProcess with the guest's exit code, so this process ends
     // here. A crash also ends this process with the exception code.
     DWORD exitCode = 0;
-    bool ran = scRun(peBuf.data(), &exitCode);
+    bool ran = scRun(&pe, &exitCode);
     // Reached only if the entry returned without exiting the process
     // (e.g. a DLL guest). Report and exit with the guest's code.
     printf("[verify] RUN %s exit=0x%08x\n", ran ? "PASS" : "FAIL", exitCode);
+    // Exit the disposable process; avoid unloading while guest workers may still run.
     return ran ? (int)exitCode : 0xE0000003;
 }
 
@@ -112,36 +193,53 @@ static int ChildRun(const wchar_t* guestPath, DWORD timeoutMs) {
 static int ParentRun(const wchar_t* guestPath, DWORD timeoutMs) {
     std::wstring exePath;
     {
-        wchar_t buf[MAX_PATH];
-        GetModuleFileNameW(nullptr, buf, MAX_PATH);
-        exePath = buf;
+        wchar_t buf[MAX_PATH] = {};
+        DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+        if (!n || n >= MAX_PATH) return 1;
+        exePath.assign(buf, n);
     }
     std::wstring harnessDir = ExeDir();
     // Guest dir becomes the child cwd, so guest_report.txt lands next to
     // the guest.
     std::wstring guestDir = guestPath;
     size_t p = guestDir.find_last_of(L"\\/");
-    if (p != std::wstring::npos) guestDir = guestDir.substr(0, p);
+    if (p == std::wstring::npos) return 1;
+    guestDir = guestDir.substr(0, p + 1);
+    RunLock lock;
+    if (!lock.Acquire()) {
+        printf("[verify] FATAL: another verification is active or lock unavailable\n");
+        return 1;
+    }
+    if (harnessDir.empty() ||
+        !RemoveOldReport(JoinDir(harnessDir, L"scarlett_verify_report.txt")) ||
+        !RemoveOldReport(JoinDir(harnessDir, L"load_report.txt")) ||
+        !RemoveOldReport(JoinDir(guestDir, L"guest_report.txt"))) {
+        printf("[verify] FATAL: cannot clear old reports (%lu)\n", GetLastError());
+        return 1;
+    }
 
     std::wstring cmd = L"\"" + exePath + L"\" --run \"" +
                        std::wstring(guestPath) + L"\"";
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0,
+    if (!CreateProcessW(exePath.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0,
                         nullptr, guestDir.c_str(), &si, &pi)) {
         printf("[verify] FATAL: CreateProcess failed (%lu)\n", GetLastError());
         return 1;
     }
     DWORD wait = WaitForSingleObject(pi.hProcess, timeoutMs);
     DWORD childCode = 0;
-    bool timedOut = false;
-    if (wait == WAIT_TIMEOUT) {
-        timedOut = true;
-        TerminateProcess(pi.hProcess, 0xE0000004);
-        WaitForSingleObject(pi.hProcess, 5000);
+    bool timedOut = wait == WAIT_TIMEOUT;
+    bool completed = wait == WAIT_OBJECT_0;
+    if (!completed) {
+        if (!timedOut) printf("[verify] FATAL: wait failed (%lu)\n", GetLastError());
+        if (!TerminateProcess(pi.hProcess, 0xE0000004))
+            printf("[verify] terminate failed (%lu)\n", GetLastError());
+        if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0)
+            printf("[verify] WARNING: child termination not confirmed\n");
     }
-    GetExitCodeProcess(pi.hProcess, &childCode);
+    bool exitKnown = GetExitCodeProcess(pi.hProcess, &childCode) != FALSE;
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
@@ -342,27 +440,8 @@ static int ParentRun(const wchar_t* guestPath, DWORD timeoutMs) {
                winrtBlock.c_str(), winrtPassed, winrtTotal);
     }
 
-    // Verdict: every reported line must be PASS.
-    bool allPass = !timedOut && childCode == 0 &&
-                   loadRep.find("loader=PASS") != std::string::npos;
-    if (!guestRep.empty()) {
-        // Each "name=PASS"/"name=FAIL" line counts.
-        size_t pos = 0;
-        while (pos < guestRep.size()) {
-            size_t eol = guestRep.find('\n', pos);
-            std::string line = guestRep.substr(
-                pos, eol == std::string::npos ? eol : eol - pos);
-            if (line.find("=FAIL") != std::string::npos) allPass = false;
-            if (line.find("=PASS") == std::string::npos &&
-                line.find('=') != std::string::npos &&
-                line.find("_detail") == std::string::npos)
-                allPass = false;
-            if (eol == std::string::npos) break;
-            pos = eol + 1;
-        }
-    } else {
-        allPass = false;
-    }
+    bool allPass = completed && exitKnown && childCode == 0 &&
+                   loadRep == "loader=PASS\n" && ReportPasses(guestRep);
     printf("--- verdict: %s ---\n", allPass ? "ALL PASS" : "FAIL");
     printf("=======================================\n");
 
@@ -374,22 +453,35 @@ static int ParentRun(const wchar_t* guestPath, DWORD timeoutMs) {
     out += loadRep;
     out += guestRep;
     out += std::string("verdict=") + (allPass ? "ALL PASS\n" : "FAIL\n");
-    WriteFileStr(JoinDir(harnessDir, L"scarlett_verify_report.txt"), out);
+    if (!WriteFileStr(JoinDir(harnessDir, L"scarlett_verify_report.txt"), out)) {
+        printf("[verify] FATAL: cannot persist verification report\n");
+        return 1;
+    }
     return allPass ? 0 : 1;
 }
 
-int main(int argc, char** argv) {
-    if (argc >= 3 && strcmp(argv[1], "--run") == 0) {
-        wchar_t guest[MAX_PATH];
-        MultiByteToWideChar(CP_UTF8, 0, argv[2], -1, guest, MAX_PATH);
-        return ChildRun(guest, 60000);
-    }
-    if (argc < 2) {
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && wcscmp(argv[1], L"--self-test") == 0) return SelfTest();
+    bool child = argc >= 2 && wcscmp(argv[1], L"--run") == 0;
+    if ((child && argc != 3) || (!child && (argc < 2 || argc > 3))) {
         printf("usage: scarlett_verify.exe <guest_pe_path> [timeout_ms]\n");
         return 2;
     }
-    wchar_t guest[MAX_PATH];
-    MultiByteToWideChar(CP_UTF8, 0, argv[1], -1, guest, MAX_PATH);
-    DWORD timeout = argc >= 3 ? (DWORD)atoi(argv[2]) : 60000;
-    return ParentRun(guest, timeout);
+    DWORD timeout = 60000;
+    if (!child && argc == 3 && !ParseTimeout(argv[2], timeout)) {
+        printf("[verify] invalid timeout_ms (expected 1..4294967294)\n");
+        return 2;
+    }
+    wchar_t guest[MAX_PATH] = {};
+    DWORD length = GetFullPathNameW(argv[child ? 2 : 1], MAX_PATH, guest, nullptr);
+    if (!length || length >= MAX_PATH) {
+        printf("[verify] invalid or unsupported guest path\n");
+        return 2;
+    }
+    DWORD attr = GetFileAttributesW(guest);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        printf("[verify] guest file not found\n");
+        return 2;
+    }
+    return child ? ChildRun(guest, timeout) : ParentRun(guest, timeout);
 }
