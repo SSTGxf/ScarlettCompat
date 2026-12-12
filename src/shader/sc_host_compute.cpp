@@ -45,14 +45,14 @@ HRESULT sc_create_lifted_compute(ID3D12Device* device, sc_dxil_backend& backend,
 }
 
 static HRESULT MakeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE type,
-    D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags,
+    D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags, size_t bytes,
     ComPtr<ID3D12Resource>& out) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = type;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = sizeof(uint32_t);
+    desc.Width = bytes;
     desc.Height = 1;
     desc.DepthOrArraySize = desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
@@ -71,24 +71,29 @@ static void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource
     barrier.Transition.StateAfter = after;
     list->ResourceBarrier(1, &barrier);
 }
-HRESULT sc_dispatch_shared_uint(ID3D12Device* device, ID3D12RootSignature* root,
-    ID3D12PipelineState* pso, uint32_t input, uint32_t* output) {
-    if (!device || !root || !pso || !output) return E_INVALIDARG;
+HRESULT sc_dispatch_shared_buffer(ID3D12Device* device, ID3D12RootSignature* root,
+    ID3D12PipelineState* pso, const uint32_t* input, uint32_t* output,
+    size_t wordCount, uint32_t groupCount) {
+    if (!device || !root || !pso || !input || !output || !wordCount ||
+        wordCount > (64u * 1024u * 1024u / sizeof(uint32_t)) ||
+        !groupCount || groupCount > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION)
+        return E_INVALIDARG;
+    const size_t bytes = wordCount * sizeof(uint32_t);
     ComPtr<ID3D12Resource> upload, gpu, readback;
     HRESULT hr = MakeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ,
-                            D3D12_RESOURCE_FLAG_NONE, upload);
+                            D3D12_RESOURCE_FLAG_NONE, bytes, upload);
     if (FAILED(hr)) return hr;
     hr = MakeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, gpu);
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, bytes, gpu);
     if (FAILED(hr)) return hr;
     hr = MakeBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_FLAG_NONE, readback);
+                    D3D12_RESOURCE_FLAG_NONE, bytes, readback);
     if (FAILED(hr)) return hr;
     void* ptr = nullptr;
-    D3D12_RANGE none{0,0}, word{0,sizeof(uint32_t)};
+    D3D12_RANGE none{0,0}, word{0,bytes};
     hr = upload->Map(0, &none, &ptr);
     if (FAILED(hr)) return hr;
-    std::memcpy(ptr, &input, sizeof(input));
+    std::memcpy(ptr, input, bytes);
     upload->Unmap(0, &word);
     ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC qd{};
@@ -104,15 +109,15 @@ HRESULT sc_dispatch_shared_uint(ID3D12Device* device, ID3D12RootSignature* root,
     ComPtr<ID3D12Fence> fence;
     hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence));
     if (FAILED(hr)) return hr;
-    list->CopyBufferRegion(gpu.Get(), 0, upload.Get(), 0, sizeof(input));
+    list->CopyBufferRegion(gpu.Get(), 0, upload.Get(), 0, bytes);
     Transition(list.Get(), gpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->SetComputeRootSignature(root);
     list->SetComputeRootUnorderedAccessView(0, gpu->GetGPUVirtualAddress());
-    list->Dispatch(1,1,1);
+    list->Dispatch(groupCount,1,1);
     Transition(list.Get(), gpu.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(readback.Get(), 0, gpu.Get(), 0, sizeof(input));
+    list->CopyBufferRegion(readback.Get(), 0, gpu.Get(), 0, bytes);
     hr = list->Close();
     if (FAILED(hr)) return hr;
     // Register before submitting. The synchronous caller must run in a
@@ -139,8 +144,12 @@ HRESULT sc_dispatch_shared_uint(ID3D12Device* device, ID3D12RootSignature* root,
     if (fence->GetCompletedValue() != 1) return E_FAIL;
     hr = readback->Map(0, &word, &ptr);
     if (FAILED(hr)) return hr;
-    std::memcpy(output, ptr, sizeof(*output));
+    std::memcpy(output, ptr, bytes);
     readback->Unmap(0, &none);
     return S_OK;
+}
+HRESULT sc_dispatch_shared_uint(ID3D12Device* device, ID3D12RootSignature* root,
+    ID3D12PipelineState* pso, uint32_t input, uint32_t* output) {
+    return sc_dispatch_shared_buffer(device, root, pso, &input, output, 1, 1);
 }
 }
