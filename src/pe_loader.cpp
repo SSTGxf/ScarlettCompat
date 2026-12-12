@@ -2305,8 +2305,16 @@ bool LoadXboxPe(const wchar_t* path, LoadedPe* out, char* err, size_t errSize) {
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE)
         return fail("cannot open %ls (err %lu)", path, GetLastError());
-    DWORD fsize = GetFileSize(h, nullptr);
-    std::vector<uint8_t> file(fsize);
+    LARGE_INTEGER fileSize{};
+    if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart < sizeof(IMAGE_DOS_HEADER) ||
+        fileSize.QuadPart > MAXDWORD) {
+        CloseHandle(h);
+        return fail("unsupported PE file size");
+    }
+    DWORD fsize = static_cast<DWORD>(fileSize.QuadPart);
+    std::vector<uint8_t> file;
+    try { file.resize(fsize); }
+    catch (...) { CloseHandle(h); return fail("cannot allocate PE file buffer"); }
     DWORD read = 0;
     if (!ReadFile(h, file.data(), fsize, &read, nullptr) || read != fsize) {
         CloseHandle(h);
@@ -2333,6 +2341,43 @@ bool LoadXboxPe(const wchar_t* path, LoadedPe* out, char* err, size_t errSize) {
         return fail("not PE32+ (magic 0x%04x)", nt->OptionalHeader.Magic);
     if (!(nt->FileHeader.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE))
         return fail("not marked executable");
+
+    // Validate all ranges used by header/section copying before touching
+    // the mapped image. Use subtraction, not unchecked 32-bit addition.
+    const auto& opt = nt->OptionalHeader;
+    const auto& fh = nt->FileHeader;
+    if (fh.SizeOfOptionalHeader != sizeof(IMAGE_OPTIONAL_HEADER64) ||
+        !fh.NumberOfSections || fh.NumberOfSections > 96 ||
+        opt.NumberOfRvaAndSizes != IMAGE_NUMBEROF_DIRECTORY_ENTRIES)
+        return fail("invalid PE optional header or section count");
+    auto fits = [](uint64_t start, uint64_t size, uint64_t limit) {
+        return start <= limit && size <= limit - start;
+    };
+    const uint64_t sectionOffset = static_cast<uint64_t>(dos->e_lfanew) +
+        sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) + fh.SizeOfOptionalHeader;
+    const uint64_t sectionBytes = static_cast<uint64_t>(fh.NumberOfSections) *
+        sizeof(IMAGE_SECTION_HEADER);
+    if (!opt.SizeOfImage || !opt.SizeOfHeaders ||
+        !fits(0, opt.SizeOfHeaders, fsize) ||
+        !fits(0, opt.SizeOfHeaders, opt.SizeOfImage) ||
+        !fits(sectionOffset, sectionBytes, opt.SizeOfHeaders) ||
+        opt.AddressOfEntryPoint >= opt.SizeOfImage)
+        return fail("invalid PE header, entry or section-table bounds");
+    const IMAGE_SECTION_HEADER* checkedSections = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < fh.NumberOfSections; ++i) {
+        const auto& s = checkedSections[i];
+        if ((s.SizeOfRawData && !fits(s.PointerToRawData, s.SizeOfRawData, fsize)) ||
+            !fits(s.VirtualAddress, s.SizeOfRawData, opt.SizeOfImage) ||
+            !fits(s.VirtualAddress, s.Misc.VirtualSize, opt.SizeOfImage))
+            return fail("PE section %u exceeds file or image bounds", i);
+    }
+    for (DWORD i = 0; i < IMAGE_NUMBEROF_DIRECTORY_ENTRIES; ++i) {
+        const auto& d = opt.DataDirectory[i];
+        // The security directory is a file offset, unlike all other RVAs.
+        if (d.Size && !fits(d.VirtualAddress, d.Size,
+                            i == IMAGE_DIRECTORY_ENTRY_SECURITY ? fsize : opt.SizeOfImage))
+            return fail("PE directory %u exceeds bounds", i);
+    }
 
     out->preferredBase = nt->OptionalHeader.ImageBase;
     Log("loader", "PE ok: machine x64, imagebase 0x%llx, entry 0x%x, "
@@ -2397,12 +2442,23 @@ bool LoadXboxPe(const wchar_t* path, LoadedPe* out, char* err, size_t errSize) {
         uint64_t delta = (uint64_t)base - out->preferredBase;
         const IMAGE_DATA_DIRECTORY& dir =
             nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        auto badReloc = [&]() {
+            VirtualFree(base, 0, MEM_RELEASE);
+            out->base = nullptr;
+            out->imageSize = 0;
+            return fail("invalid or missing PE base relocations");
+        };
+        if (!dir.VirtualAddress || !dir.Size) return badReloc();
         if (dir.VirtualAddress && dir.Size) {
             uint8_t* reloc = (uint8_t*)base + dir.VirtualAddress;
             uint8_t* end = reloc + dir.Size;
             while (reloc < end) {
+                if (static_cast<size_t>(end - reloc) < sizeof(IMAGE_BASE_RELOCATION)) return badReloc();
                 auto* block = (IMAGE_BASE_RELOCATION*)reloc;
-                if (block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION)) break;
+                if (block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+                    block->SizeOfBlock > static_cast<size_t>(end - reloc) ||
+                    (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) % sizeof(uint16_t))
+                    return badReloc();
                 uint32_t count =
                     (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / 2;
                 const uint16_t* entries =
@@ -2411,9 +2467,12 @@ bool LoadXboxPe(const wchar_t* path, LoadedPe* out, char* err, size_t errSize) {
                     uint16_t type = entries[j] >> 12;
                     uint16_t off = entries[j] & 0x0FFF;
                     if (type == IMAGE_REL_BASED_DIR64) {
-                        uint64_t* patch =
-                            (uint64_t*)((uint8_t*)base + block->VirtualAddress + off);
+                        uint64_t target = static_cast<uint64_t>(block->VirtualAddress) + off;
+                        if (!fits(target, sizeof(uint64_t), imageSize)) return badReloc();
+                        uint64_t* patch = (uint64_t*)((uint8_t*)base + target);
                         *patch += delta;
+                    } else if (type != IMAGE_REL_BASED_ABSOLUTE) {
+                        return badReloc();
                     }
                 }
                 reloc += block->SizeOfBlock;
