@@ -2,6 +2,7 @@
 #include "shader/sc_host_compute.h"
 #include <cstdio>
 #include <cstring>
+#include <array>
 
 using namespace sc;
 using Microsoft::WRL::ComPtr;
@@ -66,6 +67,24 @@ int main() {
         !check("RWStructuredBuffer<uint> result : register(u0);"
                "[numthreads(1,1,1)] void main(){result[0] = result[0]*3u+1u;}",17,52))
         return 1;
-    std::puts("DXIL compute PSO / GPU readback / CPU-GPU-CPU bridge: 3/3 PASS");
+    // Exercise a nontrivial multiword upload and readback with real GPU writes.
+    hr = sc_create_lifted_compute(device.Get(), *backend,
+        "RWStructuredBuffer<uint> result : register(u0);"
+        "[numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID)"
+        "{result[id.x] = result[id.x]*3u + id.x;}", root, pso, diagnostic);
+    if (FAILED(hr)) {
+        std::fprintf(stderr,"buffer PSO failed: %s\n",diagnostic.c_str());
+        return 1;
+    }
+    std::array<uint32_t,256> inputs{}, outputs{};
+    for (size_t i = 0; i < inputs.size(); ++i)
+        inputs[i] = static_cast<uint32_t>(i ^ 0x1234u);
+    if (sc_dispatch_shared_buffer(device.Get(),root.Get(),pso.Get(),
+          inputs.data(),outputs.data(),0,4) != E_INVALIDARG ||
+        FAILED(sc_dispatch_shared_buffer(device.Get(),root.Get(),pso.Get(),
+          inputs.data(),outputs.data(),inputs.size(),4))) return 1;
+    for (size_t i = 0; i < inputs.size(); ++i)
+        if (outputs[i] != inputs[i]*3u + static_cast<uint32_t>(i)) return 1;
+    std::puts("DXIL compute PSO / GPU readback / CPU-GPU-CPU bridge: 4/4 PASS");
     return 0;
 }
