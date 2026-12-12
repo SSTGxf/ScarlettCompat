@@ -96,6 +96,10 @@ echo === 4. Verification harness ===
 cl /nologo /EHsc /MD /O2 /W3 /I"%ROOT%include" "%ROOT%src\verify.cpp" /Fe"%OUT%\scarlett_verify.exe" /Fo%OUT%\ /Fd%OUT%\scarlett_verify.pdb /link "%OUT%\ScarlettCompat.lib"
 if errorlevel 1 exit /b 1
 
+echo === 4a. Verification parser regression tests ===
+"%OUT%\scarlett_verify.exe" --self-test
+if errorlevel 1 exit /b 1
+
 echo === 5. Verify: guests through the layer ===
 copy /Y "%OUT%\ScarlettCompat.dll" "%OUT%\ScarlettCompat.dll" >nul
 cd /d "%OUT%"
