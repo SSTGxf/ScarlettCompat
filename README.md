@@ -1,5 +1,12 @@
 # ScarlettCompat
 
+<p align="center">
+  <img src="https://img.shields.io/badge/TYPE-Compatibility-17b8a6?style=for-the-badge" alt="TYPE Compatibility" />
+  <img src="https://img.shields.io/badge/TARGET-Xbox%20Series%20X-64748b?style=for-the-badge" alt="TARGET Xbox Series X" />
+  <img src="https://img.shields.io/badge/HOST-Windows-2563eb?style=for-the-badge" alt="HOST Windows" />
+  <img src="https://img.shields.io/badge/API-Game%20Core-22c55e?style=for-the-badge" alt="API Game Core" />
+</p>
+
 A compatibility layer for running Xbox Series X (Scarlett) Game Core titles on
 Windows PC — built from scratch, because nothing existing covers Series X.
 
